@@ -97,7 +97,6 @@ def scheminggobar_geo_choices(field, schema):
         Este validador puede usar un helper a definir que convierta el valor recibido (id o nombre) en un
         polígono o multipolígono y devuelva el mismo así como la URI de la entidad, se guardarían ambos
         """
-        log.error(f"esto es lo que devuelve schemingobar_geo_choices{value}")
         return value
 
 
@@ -448,9 +447,6 @@ def scheminggobar_spatial_uri_validator(field, schema):
         try:
             union = unary_union(polygons)
             geoj = shapely.to_geojson(union)
-            log.error(f"geoj es un objeto de tipo: {type(geoj)}")
-
-
             #minx, miny, maxx, maxy = union.bounds
         except Exception as e:
             log.error('schemingdcat_spatial_uri_validator: union failed: %s', e)
