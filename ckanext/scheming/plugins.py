@@ -4,9 +4,7 @@ import os
 import inspect
 import logging
 from functools import wraps
-import requests
 import datetime
-from .utils import recalculate_dataset_fields
 
 import six
 import yaml
@@ -395,72 +393,36 @@ class SchemingDatasetsPlugin(p.SingletonPlugin, DefaultDatasetForm,
 
 class DgobarDataLifeCyclePlugin(p.SingletonPlugin):
     """
-    Gestiona el ciclo de vida de los datos en el portal datos.gob.ar:
-    - Recalcula dataset_modified y dataset_status al crear un dataset
-      o cuando cambia el last_modified de un recurso.
-    - Enriquece last_modified de recursos desde headers HTTP si no está presente.
-    - Limpia campos espaciales/temporales del índice Solr.
+    Gestiona el ciclo de vida de los datos en el portal datos.gob.ar.
+
+    dataset_modified y dataset_status se calculan únicamente desde el comando
+    CLI `ckan dgobar-lifecycle refresh` (ver cli.py), corrido una vez por día
+    por cron. No hay hooks de create/update: los harvesters ignoran esos
+    campos y preservan los valores calculados acá.
+    Ver docs/dgobar_data_lifecycle_mejoras.md.
     """
-    p.implements(p.IPackageController, inherit=True)
-    p.implements(p.IResourceController, inherit=True)
+    p.implements(p.IClick)
+    ### p.implements(p.IPackageController, inherit=True)
+
+    # ==========================================================================
+    # IClick
+    # ==========================================================================
+
+    def get_commands(self):
+        from ckanext.scheming.cli import lifecycle
+        return [lifecycle]
 
     # ==========================================================================
     # IPackageController
     # ==========================================================================
 
-    def after_dataset_create(self, context, pkg_dict):
-        if context.get('__recalculating_dataset_fields'):
-            return
-        recalculate_dataset_fields(pkg_dict['id'])
-
-    def before_dataset_index(self, data_dict):
-        data_dict.pop('spatial_coverage', None)
-        data_dict.pop('temporal_coverage', None)
-        return data_dict
-
-    # ==========================================================================
-    # IResourceController
-    # ==========================================================================
-
-    def _get_last_modified_from_url(self, resource):
-        """Intenta obtener Last-Modified del header HTTP de la URL del recurso."""
-        url = resource.get('url')
-        if not url:
-            return None
-        try:
-            response = requests.head(url, timeout=5, allow_redirects=True)
-            last_modified = response.headers.get('Last-Modified')
-            if last_modified:
-                from email.utils import parsedate_to_datetime
-                dt = parsedate_to_datetime(last_modified)
-                return dt.isoformat()
-        except requests.RequestException:
-            return None
-        return None
-
-    def before_resource_create(self, context, resource):
-        if not resource.get('last_modified'):
-            last_modified = self._get_last_modified_from_url(resource)
-            resource['last_modified'] = last_modified
-
-
-    def before_resource_update(self, context, current, resource):
-        context['__previous_last_modified'] = current.get('last_modified')
-        if not resource.get('last_modified'):
-            last_modified = self._get_last_modified_from_url(resource)
-            resource['last_modified'] = last_modified
-
-
-
-    def after_resource_update(self, context, resource):
-        if context.get('__recalculating_dataset_fields'):
-            return
-        pkg_id = resource.get('package_id')
-        if not pkg_id:
-            return
-        if resource.get('last_modified') != context.get('__previous_last_modified'):
-            recalculate_dataset_fields(pkg_id)
-
+    ### No es parte del ciclo de vida; correspondería al plugin de scheming.
+    ### Desactivado: verificar que indexar spatial_coverage/temporal_coverage
+    ### no rompa Solr.
+    ### def before_dataset_index(self, data_dict):
+    ###     data_dict.pop('spatial_coverage', None)
+    ###     data_dict.pop('temporal_coverage', None)
+    ###     return data_dict
 
 
 def expand_form_composite(data, fieldnames):

@@ -14,8 +14,8 @@ DATASET_DISTRIBUTION_TYPES = {
     'http://purl.org/dc/dcmitype/Dataset#geographic',
 }
 
-# Mapeo de accrualPeriodicity (valores del yaml) → tolerancia máxima
-# La tolerancia es el doble del período, igual que en tu función original.
+# Mapeo de accrualPeriodicity (valores del yaml) → tolerancia.
+# Si pasó más que la tolerancia → desactualizado; más del doble → sin mantenimiento.
 # None = eventual → siempre vigente
 PERIOD_TOLERANCE = {
     'http://publications.europa.eu/resource/authority/frequency/CONT': datetime.timedelta(days=30),
@@ -35,10 +35,41 @@ PERIOD_TOLERANCE = {
     'http://publications.europa.eu/resource/authority/frequency/IRREG': None,  # eventual
 }
 
+# El schema (ckan_dataset_datgobar.yaml) guarda la periodicidad como código
+# ISO 8601 del perfil datos.gob.ar (R/P1D, R/P1M, eventual...). Se mapean a la
+# URI EU equivalente (mismo mapeo que label_to_value_mapping.json del
+# harvester) para que ambas formas tengan tolerancia.
+# "sin especificar" queda afuera a propósito → STATUS_SIN_DETERMINAR.
+_EU_FREQ = 'http://publications.europa.eu/resource/authority/frequency/'
+_ISO_TO_EU_FREQ = {
+    'R/PT1S': 'CONT',
+    'R/PT1M': 'CONT',
+    'R/PT1H': 'HOURLY',
+    'R/P1D': 'DAILY',
+    'R/P1W': 'WEEKLY',
+    'R/P0.5M': 'BIWEEKLY',
+    'R/P1M': 'MONTHLY',
+    'R/P2M': 'BIMONTHLY',
+    'R/P3M': 'QUARTERLY',
+    'R/P4M': 'ANNUAL_3',
+    'R/P6M': 'ANNUAL_2',
+    'R/P1Y': 'ANNUAL',
+    'R/P2Y': 'BIENNIAL',
+    'R/P4Y': 'QUADRENNIAL',
+    'R/P10Y': 'DECENNIAL',
+    'eventual': 'IRREG',
+}
+PERIOD_TOLERANCE.update({
+    iso: PERIOD_TOLERANCE[_EU_FREQ + eu] for iso, eu in _ISO_TO_EU_FREQ.items()
+})
+
 # Valores de status del yaml
 STATUS_VIGENTE = 'http://purl.org/adms/status/Completed'
 STATUS_DESACTUALIZADO = 'http://purl.org/adms/status/Deprecated'
 STATUS_SIN_MANTENIMIENTO = 'http://purl.org/adms/status/Withdrawn'
+# Valor propio (no ADMS): sin fecha de modificación conocida o periodicidad
+# desconocida. Es el valor inicial hasta que corre el cron.
+STATUS_SIN_DETERMINAR = 'sin_determinar'
 
 
 # ===========================================================================
@@ -73,17 +104,12 @@ def _get_latest_modified(resources):
     Prioridad 1: recursos con distribution_type en DATASET_DISTRIBUTION_TYPES
     Prioridad 2: todos los recursos (fallback)
 
-    Para cada recurso, el orden de campos a consultar es:
-    last_modified → metadata_modified → created
+    Solo se usa last_modified del recurso (lo escribe el cron a partir del
+    header Last-Modified, o CKAN al subir un archivo). No hay fallback a
+    metadata_modified ni created: editar metadatos no implica datos nuevos.
     """
-    DATE_FIELDS = ('last_modified', 'metadata_modified', 'created')
-
     def _best_date_for_resource(res):
-        for field in DATE_FIELDS:
-            parsed = _parse_date(res.get(field))
-            if parsed:
-                return parsed
-        return None
+        return _parse_date(res.get('last_modified'))
 
     # Intento 1: solo recursos de tipo Dataset
     dataset_resources = [
@@ -109,32 +135,34 @@ def _get_latest_modified(resources):
 
 def _compute_status(last_modified_dt, accrual_periodicity):
     """
-    Retorna el URI de status correspondiente según la lógica de tu función
-    comp_mod_conperiod, adaptada a los valores URI del yaml.
+    Retorna el valor de status según la periodicidad y la última modificación.
+    El orden de los chequeos importa:
 
-    - eventual (IRREG) → siempre STATUS_VIGENTE
-    - si (hoy - last_modified) > tolerancia * 2 → STATUS_SIN_MANTENIMIENTO
-    - si (hoy - last_modified) > tolerancia     → STATUS_DESACTUALIZADO
-    - si no                                      → STATUS_VIGENTE
-    - si no hay last_modified                    → STATUS_VIGENTE (indeterminable)
+    1. periodicidad vacía o desconocida          → STATUS_SIN_DETERMINAR
+    2. eventual (IRREG)                          → STATUS_VIGENTE (sin mirar fechas)
+    3. sin last_modified                         → STATUS_SIN_DETERMINAR
+    4. (hoy - last_modified) > tolerancia * 2    → STATUS_SIN_MANTENIMIENTO
+    5. (hoy - last_modified) > tolerancia        → STATUS_DESACTUALIZADO
+    6. si no                                     → STATUS_VIGENTE
     """
-    if not accrual_periodicity:
-        return STATUS_VIGENTE
+    if not accrual_periodicity or accrual_periodicity not in PERIOD_TOLERANCE:
+        return STATUS_SIN_DETERMINAR
 
-    tolerance = PERIOD_TOLERANCE.get(accrual_periodicity)
+    tolerance = PERIOD_TOLERANCE[accrual_periodicity]
 
     # eventual → siempre vigente
     if tolerance is None:
         return STATUS_VIGENTE
 
     if not last_modified_dt:
-        # No hay fecha → indeterminable, dejamos vigente como comportamiento neutro
-        return STATUS_VIGENTE
+        return STATUS_SIN_DETERMINAR
 
-    today = datetime.datetime.now()
-    # Normalizamos timezone: si last_modified tiene tz, quitamos
+    # Comparamos en UTC naive: CKAN guarda last_modified en UTC sin tz, y si
+    # viene con tz (p. ej. del header HTTP) se convierte antes de descartarla.
+    today = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     if last_modified_dt.tzinfo is not None:
-        last_modified_dt = last_modified_dt.replace(tzinfo=None)
+        last_modified_dt = last_modified_dt.astimezone(
+            datetime.timezone.utc).replace(tzinfo=None)
 
     delta = today - last_modified_dt
 
@@ -146,15 +174,34 @@ def _compute_status(last_modified_dt, accrual_periodicity):
         return STATUS_VIGENTE
 
 
+def site_user_context(**extra):
+    """
+    Contexto para escrituras de sistema (CLI, tareas, hooks): ignore_auth más
+    el site user de CKAN. El plugin activity necesita un usuario real en
+    context['user'] para registrar la actividad; sin él falla con
+    "User not found".
+    """
+    site_user = toolkit.get_action('get_site_user')({'ignore_auth': True}, {})
+    context = {'ignore_auth': True, 'user': site_user['name']}
+    context.update(extra)
+    return context
+
+
 def recalculate_dataset_fields(pkg_id):
     """
     Puede llamarse desde cualquier contexto: plugin, tarea asincrónica, CLI.
     Hace package_show, calcula y patchea si hay cambios.
+
+    Los datasets en sin mantenimiento no se tocan: es una marca del nodo.
+    Si no hay fecha, dataset_modified se deja como está.
     """
     pkg_dict = toolkit.get_action('package_show')(
         {'ignore_auth': True},
         {'id': pkg_id}
     )
+
+    if pkg_dict.get('dataset_status') == STATUS_SIN_MANTENIMIENTO:
+        return {}
 
     resources = pkg_dict.get('resources', [])
     latest_dt, fuente = _get_latest_modified(resources)
@@ -170,7 +217,7 @@ def recalculate_dataset_fields(pkg_id):
 
     if patch_data:
         toolkit.get_action('package_patch')(
-            {'ignore_auth': True, '__recalculating_dataset_fields': True},
+            site_user_context(__recalculating_dataset_fields=True),
             {'id': pkg_id, **patch_data}
         )
         log.info('Dataset %s actualizado: %s', pkg_id, patch_data)

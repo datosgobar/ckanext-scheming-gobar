@@ -239,6 +239,11 @@ dataset_fields:
     - value: http://purl.org/adms/status/Withdrawn
       label: sin mantenimiento
 
+    # Valor propio (no ADMS): dataset sin fecha de modificación conocida
+    # o que todavía no pasó por el cron del ciclo de vida.
+    - value: sin_determinar
+      label: sin determinar
+
 
 # ===========================================================================
 # CAMPOS DE TÓPICOS (supertheme, theme, keyword, hvd_category)
