@@ -62,11 +62,29 @@ def _is_public_url(url):
     return True
 
 
+def _probe_url(url):
+    """
+    URL a consultar para obtener Last-Modified. Los links compartidos de
+    SharePoint/OneDrive abren el visor web (HTML, sin Last-Modified); con
+    download=1 sirven el archivo con su fecha real. No modifica el recurso.
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return url
+    host = (parsed.hostname or "").lower()
+    if host.endswith(".sharepoint.com") and "download=1" not in parsed.query:
+        sep = "&" if parsed.query else "?"
+        return url + sep + "download=1"
+    return url
+
+
 def _fetch_last_modified(url):
     """
     Retorna el header Last-Modified de la URL como datetime UTC naive, o None.
     Prueba HEAD y, si el servidor no lo soporta, GET sin descargar el cuerpo.
     """
+    url = _probe_url(url)
     try:
         resp = requests.head(url, timeout=HTTP_TIMEOUT, allow_redirects=True,
                              headers=HTTP_HEADERS)
